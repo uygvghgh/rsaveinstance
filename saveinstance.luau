@@ -1,3 +1,4 @@
+--updated
 --!native
 --!optimize 2
 --!divine-intellect
@@ -3663,6 +3664,8 @@ end
 --- @field ReadMe boolean -- Add a README script to the save. It contains save details (place ID, date, time, platform, executor, recovered scripts, warnings) and tips. ___Default:___ true
 --- @field Decompile boolean -- Turn the compiled script back into source code (decompile). This replaces the `Source` of each [LuaSourceContainer] with decompiled code. If this is off, `Source` says decompiling is disabled. ___Default:___ true
 --- @field SaveBytecode boolean -- If the executor supports `getscriptbytecode`, add the compiled script data (bytecode) to `Source` as a comment. You can decompile it later. This respects `DecompileIgnore`. ___Default:___ false
+--- @field MultiDecompile boolean -- Decompile multiple scripts concurrently. Default: false
+--- @field DecompileThreads number -- Maximum concurrent decompile jobs. Default: 4
 --- @field DecompileTimeout number -- How many seconds one decompile call can take. If it takes longer, the script stops waiting and writes a timeout message in `Source`. Set to -1 to disable the timeout. ___Default:___ 10
 --- @field BytecodeTimeout number -- How many seconds a `getscriptbytecode` call can take. If it takes longer, the script stops waiting and skips the bytecode for that script. Set to -1 to disable the timeout. ___Default:___ 3
 --- @field DecompileIgnore {Instance | string} | {[Instance | string]: boolean | {[string]: boolean}} -- Skip decompiling matched [Instance]s and their children. `Source` becomes a short ignored message. You can pass an [Instance], a class name, or `ClassName = {Name1, Name2}`. Set an [Instance] to `false` to skip only that instance, not its children. ___Default:___ {TextChatService}
@@ -3826,6 +3829,8 @@ local function synsaveinstance(...)
 		CompressionMode = "zstd",
 		CompressionLevel = 9,
 		Decompile = true,
+		MultiDecompile = false,
+		DecompileThreads = 4,
 		DecompileTimeout = 10,
 		DecompileJobless = false,
 		RecoverScriptsFromAssets = true,
@@ -4692,7 +4697,7 @@ local function synsaveinstance(...)
 		return unpack(result)
 	end
 
-	local function makeTimeoutHandler(timeout, f, timeout_return)
+	local function makeSingleTimeoutHandler(timeout, f, timeout_return)
 		if timeout < 0 then
 			return function(...)
 				return pcall(f, ...)
@@ -4752,6 +4757,31 @@ local function synsaveinstance(...)
 		end
 	end
 
+	local function makeTimeoutHandler(timeout, f, timeout_return)
+		if not OPTIONS.MultiDecompile or timeout < 0 then
+			return makeSingleTimeoutHandler(timeout, f, timeout_return)
+		end
+		return function(...)
+			local done, ok, result
+			local timer = task.delay(timeout, function()
+				if not done then
+					done, ok, result = true, false, timeout_return
+				end
+			end)
+			task.spawn(function(...)
+				local success, output = pcall(f, ...)
+				if not done then
+					done, ok, result = true, success, output
+					task.cancel(timer)
+				end
+			end, ...)
+			while not done do task.wait() end
+			return ok, result
+		end
+	end
+
+	local prefetched = {}
+	local prefetching = false
 	local decompileIgnoreMap = {}
 
 	local DecompileJobless = OPTIONS.DecompileJobless
@@ -4824,7 +4854,12 @@ local function synsaveinstance(...)
 				-- task.wait() -- TODO Maybe remove?
 			end
 
-			local ok, result = run_with_loading("Decompiling " .. script.Name, true, nil, decomp, script)
+			local ok, result
+			if prefetching then
+				ok, result = decomp(script)
+			else
+				ok, result = run_with_loading("Decompiling " .. script.Name, true, nil, decomp, script)
+			end
 			if not result then
 				ok, result = false, "Empty Output"
 			end
@@ -4972,7 +5007,8 @@ local function synsaveinstance(...)
 				value = "-- [FilteringEnabled] Server Scripts are IMPOSSIBLE to save" -- TODO: Could be not just server scripts in the future
 			end
 		else
-			value = ldecompile(instance)
+			value = prefetched[instance] or ldecompile(instance)
+			prefetched[instance] = nil
 			if SaveBytecode then
 				local output = SaveBytecode(instance)
 				if output then
@@ -6373,6 +6409,42 @@ local function synsaveinstance(...)
 			end
 		end
 		ctx.mainRoots = mainRoots
+
+		if OPTIONS.MultiDecompile and OPTIONS.Decompile and decompile and not DecompileJobless and not IgnoreProperties.Source then
+			local scripts = {}
+			for _, obj in ctx.ordered do
+				local override = InstancesOverrides[obj]
+				if not ctx.entries[obj].propsOnly and isLuaSourceContainer(obj) and not decompileIgnoreMap[obj]
+					and not (SourceCache and SourceCache[obj])
+					and not (override and override.Properties and override.Properties.Source ~= nil)
+					and not (obj:IsA("LocalScript") and obj.RunContext == Enum.RunContext.Server)
+					and not (not obj:IsA("LocalScript") and obj:IsA("Script") and obj.RunContext ~= Enum.RunContext.Client) then
+					scripts[#scripts + 1] = obj
+				end
+			end
+			local nextjob, finished = 1, 0
+			local workers = math.min(#scripts, math.max(1, math.floor(OPTIONS.DecompileThreads)))
+			prefetching = true
+			run_with_loading("Decompiling scripts", true, nil, function()
+				for i = 1, workers do
+					task.spawn(function()
+						while nextjob <= #scripts do
+							local obj = scripts[nextjob]
+							nextjob += 1
+							local ok, result = pcall(ldecompile, obj)
+							if ok then
+								prefetched[obj] = result
+							else
+								prefetched[obj] = "-- Failed to decompile: " .. tostring(result)
+							end
+						end
+						finished += 1
+					end)
+				end
+				while finished < workers do task.wait() end
+			end)
+			prefetching = false
+		end
 
 		local chunks = OPTIONS.Binary and emitBinary(ctx) or emitXML(ctx)
 
