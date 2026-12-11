@@ -1,4 +1,4 @@
---updated
+--updated2
 --!native
 --!optimize 2
 --!divine-intellect
@@ -3672,6 +3672,7 @@ end
 --- @field SourceCache {[Instance]: string} | false -- Source text to use for these scripts as-is instead of decompiling them. ___Default:___ false
 --- @field DecompileJobless boolean -- Only use scripts that are already in the decompile cache. Missing scripts get a short not-found message. This turns on `scriptcache`. ___Default:___ false
 --- @field scriptcache boolean -- If the executor supports `getscriptbytecode`, cache decompiled code. This avoids decompiling the same script twice. The cache stays after the script reloads. ___Default:___ true
+--- @field ServerRecovery boolean -- Embed client call candidates and inactive remote-handler templates in ServerScriptService in a place save. Not original server source. Default: false
 --- @field RecoverScriptsFromAssets boolean -- Recover the original `Source` of scripts that were published as assets. Changes made after publishing are not included. ___Default:___ true
 --- @field IsolatePlayers boolean -- Put every [Player] under a top-level `"Players"` Folder instead of inside the [Players] service. This turns on `SaveNotCreatable`. If both are on, this option is used instead of `IsolateLocalPlayer`. ___Default:___ false
 --- @field IsolateLocalPlayer boolean -- Save the LocalPlayer as a Folder named `"LocalPlayer"` instead of a [Player] object. This is ignored if `IsolatePlayers` is on. ___Default:___ false
@@ -3807,6 +3808,81 @@ end
 -- *   SaveInstanceOptions -> options (supported properties are probed; executor sets vary)
 -- *   string   -> FilePath option
 -- *   Instance -> Object option
+local function recoverycalls(calls, obj, source)
+	if not calls or type(source) ~= "string" then return end
+	if obj:IsA("Script") and obj.RunContext ~= Enum.RunContext.Client then return end
+	if obj:IsA("LocalScript") and obj.RunContext == Enum.RunContext.Server then return end
+	local n = 0
+	for line in string.gmatch(source .. "\n", "([^\n]*)\n") do
+		n += 1
+		if not line:match("^%s*%-%-") and (line:match(":%s*FireServer%s*%(") or line:match(":%s*InvokeServer%s*%(") or line:match("%.%s*OnClientEvent%f[^%w_]") or line:match("%.%s*OnClientInvoke%f[^%w_]")) then
+			local name = obj:GetFullName():gsub("[\r\n]", " ")
+			calls[#calls + 1] = string.format("-- %q:%d %q", name, n, (line:sub(1, 500):gsub("\r", " ")))
+		end
+	end
+end
+
+local function recoverysource(ctx, calls)
+	local out = {
+		"-- Reconstructed templates, NOT recovered server source.",
+		"-- Review and implement the handlers before enabling them in Studio.",
+		"-- Client call candidates (text matching, not resolved references):",
+	}
+	table.sort(calls)
+	for _, line in calls do
+		out[#out + 1] = line
+	end
+	out[#out + 1] = [[
+
+local enabled = false
+if not enabled then return end
+
+local function find(...)
+	local obj = game
+	for _, name in {...} do
+		local match
+		for _, child in obj:GetChildren() do
+			if child.Name == name then
+				if match then return nil end
+				match = child
+			end
+		end
+		if not match then return nil end
+		obj = match
+	end
+	return obj
+end
+]]
+	local count = 0
+	for _, obj in ctx.ordered do
+		local entry = ctx.entries[obj]
+		local class = entry.class
+		if class == "RemoteEvent" or class == "UnreliableRemoteEvent" or class == "RemoteFunction" then
+			local parts = {}
+			local node = obj
+			while node do
+				local e = ctx.entries[node]
+				local props = e.override and e.override.Properties
+				local name = props and props.Name or node.Name
+				table.insert(parts, 1, string.format("%q", name))
+				node = e.parent
+			end
+			local args = table.concat(parts, ", ")
+			count += 1
+			out[#out + 1] = "\ndo\n\tlocal remote = find(" .. args .. ")"
+			out[#out + 1] = "\tif remote and remote:IsA(" .. string.format("%q", class) .. ") then"
+			if class == "RemoteFunction" then
+				out[#out + 1] = '\t\tremote.OnServerInvoke = function(plr, ...)\n\t\t\terror("Server function not reconstructed")\n\t\tend'
+			else
+				out[#out + 1] = '\t\tremote.OnServerEvent:Connect(function(plr, ...)\n\t\t\twarn("Server event not reconstructed")\n\t\tend)'
+			end
+			out[#out + 1] = '\telse\n\t\twarn("Remote missing or ambiguous:", ' .. args .. ')\n\tend\nend'
+		end
+	end
+	out[#out + 1] = string.format("\n-- %d remote templates; %d candidate call sites.", count, #calls)
+	return table.concat(out, "\n")
+end
+
 local function synsaveinstance(...)
 	if USSI.Running then
 		return error("saveinstance is already initializing another save", 2)
@@ -3834,6 +3910,7 @@ local function synsaveinstance(...)
 		DecompileTimeout = 10,
 		DecompileJobless = false,
 		RecoverScriptsFromAssets = true,
+		ServerRecovery = false,
 		-- decomptype = "",
 		scriptcache = true,
 		SaveBytecode = false,
@@ -4780,6 +4857,11 @@ local function synsaveinstance(...)
 		end
 	end
 
+	local recovery = OPTIONS.ServerRecovery and not OPTIONS.Anonymous and not IsModel and {} or nil
+	local recoverycache = recovery and {}
+	if OPTIONS.ServerRecovery and not recovery then
+		warn("ServerRecovery requires a non-anonymous place save")
+	end
 	local prefetched = {}
 	local prefetching = false
 	local decompileIgnoreMap = {}
@@ -4956,6 +5038,7 @@ local function synsaveinstance(...)
 		end
 		local userSource = SourceCache and SourceCache[instance] -- * SourceCache option: user-supplied source wins over decompiling
 		if userSource then
+			recoverycalls(recovery, instance, userSource)
 			return userSource
 		end
 		local value
@@ -5009,6 +5092,7 @@ local function synsaveinstance(...)
 		else
 			value = prefetched[instance] or ldecompile(instance)
 			prefetched[instance] = nil
+			recoverycalls(recovery, instance, value)
 			if SaveBytecode then
 				local output = SaveBytecode(instance)
 				if output then
@@ -5201,6 +5285,11 @@ local function synsaveinstance(...)
 		end
 
 		if ValueType == "ProtectedString" and PropertyName == "Source" and isLuaSourceContainer(instance) then
+			if recoverycache and recoverycache[instance] ~= nil then
+				local source = recoverycache[instance]
+				recoverycache[instance] = nil
+				return source
+			end
 			return sourceFor(instance, decompileIgnoreMap[instance])
 		end
 
@@ -6444,6 +6533,57 @@ local function synsaveinstance(...)
 				while finished < workers do task.wait() end
 			end)
 			prefetching = false
+		end
+
+		if recovery then
+			if not IgnoreProperties.Source then
+				for _, obj in ctx.ordered do
+					local e = ctx.entries[obj]
+					if not e.propsOnly and isLuaSourceContainer(obj) then
+						local props = e.override and e.override.Properties
+						if props and props.Source ~= nil then
+							recoverycalls(recovery, obj, props.Source)
+						else
+							recoverycache[obj] = sourceFor(obj, decompileIgnoreMap[obj])
+						end
+						yieldIfDue()
+					end
+				end
+			end
+
+			local function addnode(class, name, parent, source)
+				local node = {}
+				local props = {Name = name, Source = source}
+				local entry = {
+					tag = class, class = class, propClass = class,
+					propsOnly = true, virtual = true, parent = parent,
+					children = {}, override = {Properties = props},
+				}
+				ctx.entries[node] = entry
+				ctx.refs[node] = ctx.instCount
+				ctx.instCount += 1
+				ctx.instTypeCount += 1
+				ctx.classList[class .. "\0ServerRecovery"] = {node}
+				ctx.ordered[#ctx.ordered + 1] = node
+				if parent then
+					table.insert(ctx.entries[parent].children, node)
+				else
+					table.insert(ctx.roots, node)
+					table.insert(ctx.mainRoots, node)
+				end
+				return node
+			end
+
+			local parent
+			for _, obj in ctx.mainRoots do
+				if ctx.entries[obj].class == "ServerScriptService" then
+					parent = obj
+					break
+				end
+			end
+			local source = recoverysource(ctx, recovery)
+			parent = parent or addnode("ServerScriptService", "ServerScriptService")
+			addnode("Script", "ServerRecovery", parent, source)
 		end
 
 		local chunks = OPTIONS.Binary and emitBinary(ctx) or emitXML(ctx)
